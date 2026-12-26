@@ -14,7 +14,7 @@ use impossible_server_core::RequestContext;
 use impossible_voice_audio::{
     AudioLimits, EnergyVad, IncrementalPcm16, MonoPcm, StreamingResampler, VadConfig, VadEvent,
 };
-use impossible_voice_sherpa_sys::{OnlineRecognizer, OnlineStream};
+use impossible_voice_sherpa_sys::{OnlineRecognizer, OnlineStream, Recognition};
 
 const ENGINE_SAMPLE_RATE: u32 = 16_000;
 const VAD_FRAME_SAMPLES: usize = 320;
@@ -97,10 +97,91 @@ pub struct Transcript {
     pub text: String,
 }
 
+/// One recognized word with its time span in the submitted recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    /// Word text without surrounding spaces.
+    pub text: String,
+    /// Start time in seconds.
+    pub start_seconds: f32,
+    /// End time in seconds.
+    pub end_seconds: f32,
+}
+
+/// Final batch transcript with word timings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedTranscript {
+    /// Recognized UTF-8 text.
+    pub text: String,
+    /// Duration of the submitted recording in seconds.
+    pub duration_seconds: f32,
+    /// Recognized words in order. Empty when the recognizer reports no token timings.
+    pub words: Vec<Word>,
+}
+
+/// Converts the runtime's token times to the pinned model's real frame times.
+///
+/// The sherpa-onnx v1.13.8 online CTC recognizer converts frame indices with a hard-coded 4x
+/// subsampling factor (`online-recognizer-ctc-impl.h`), but the pinned `NeMo` fast-conformer model
+/// subsamples 8x (80 ms frames), so raw token times are half the true position.
+const TOKEN_TIME_SCALE: f32 = 2.0;
+/// Duration of one model output frame in seconds.
+const FRAME_SECONDS: f32 = 0.08;
+/// How long after a word's onset the streaming CTC model emits its first token.
+///
+/// Measured against words placed at known offsets with the pinned model: first tokens arrive
+/// 0.26-0.57 s after onset, while final tokens land at the word's end.
+const TOKEN_EMISSION_LEAD_SECONDS: f32 = 0.3;
+
+/// Groups timed tokens into words with times in the submitted recording.
+///
+/// A token that starts with a space (or the `▁` word marker) opens a new word. A word starts
+/// shortly before its first token is emitted and ends one frame after its last token, never
+/// past the next word's start or the end of the recording.
+fn words_from_tokens(recognition: &Recognition, duration_seconds: f32) -> Vec<Word> {
+    let mut raw: Vec<(String, f32, f32)> = Vec::new();
+    let mut boundary = true;
+    for token in &recognition.tokens {
+        boundary |= token.text.starts_with([' ', '\u{2581}']);
+        let piece = token.text.trim_matches([' ', '\u{2581}']);
+        if piece.is_empty() {
+            continue;
+        }
+        let time = token.start_seconds * TOKEN_TIME_SCALE;
+        match raw.last_mut() {
+            Some((text, _, last)) if !boundary => {
+                text.push_str(piece);
+                *last = time;
+            }
+            _ => raw.push((piece.to_owned(), time, time)),
+        }
+        boundary = token.text.ends_with([' ', '\u{2581}']);
+    }
+    let starts = raw
+        .iter()
+        .map(|(_, first, _)| (first - TOKEN_EMISSION_LEAD_SECONDS).max(0.0))
+        .collect::<Vec<_>>();
+    let mut words = Vec::with_capacity(raw.len());
+    for (index, (text, _, last)) in raw.into_iter().enumerate() {
+        let start = starts[index].min(duration_seconds);
+        let next = starts.get(index + 1).copied().unwrap_or(duration_seconds);
+        let end = (last + FRAME_SECONDS)
+            .min(next)
+            .min(duration_seconds)
+            .max(start);
+        words.push(Word {
+            text,
+            start_seconds: start,
+            end_seconds: end,
+        });
+    }
+    words
+}
+
 trait BackendStream: Send {
     fn accept(&mut self, samples: &[f32]) -> Result<(), SttError>;
     fn interim(&self) -> Result<String, SttError>;
-    fn finish(&mut self) -> Result<String, SttError>;
+    fn finish(&mut self) -> Result<Recognition, SttError>;
 }
 
 trait Backend: Send + Sync {
@@ -130,8 +211,8 @@ impl BackendStream for NativeStream {
         self.0.text().map_err(|_| SttError::Engine)
     }
 
-    fn finish(&mut self) -> Result<String, SttError> {
-        self.0.finish().map_err(|_| SttError::Engine)
+    fn finish(&mut self) -> Result<Recognition, SttError> {
+        self.0.finish_timed().map_err(|_| SttError::Engine)
     }
 }
 
@@ -220,6 +301,19 @@ impl SttEngine {
         audio: &MonoPcm,
         context: &RequestContext,
     ) -> Result<String, SttError> {
+        self.transcribe_timed(audio, context)
+            .map(|transcript| transcript.text)
+    }
+
+    /// Transcribes a complete validated mono recording with word timings.
+    ///
+    /// # Errors
+    /// Returns a sanitized bound, cancellation, audio, or native engine error.
+    pub fn transcribe_timed(
+        &self,
+        audio: &MonoPcm,
+        context: &RequestContext,
+    ) -> Result<TimedTranscript, SttError> {
         ensure_active(context)?;
         let _permit = self.limiter.acquire()?;
         self.limits
@@ -232,9 +326,15 @@ impl SttEngine {
         let mut stream = self.backend.stream()?;
         stream.accept(converted.samples())?;
         ensure_active(context)?;
-        let text = finish_with_tail_padding(stream.as_mut())?;
+        let recognition = finish_with_tail_padding(stream.as_mut())?;
         ensure_active(context)?;
-        Ok(text)
+        #[allow(clippy::cast_precision_loss)]
+        let duration_seconds = converted.samples().len() as f32 / ENGINE_SAMPLE_RATE as f32;
+        Ok(TimedTranscript {
+            words: words_from_tokens(&recognition, duration_seconds),
+            text: recognition.text,
+            duration_seconds,
+        })
     }
 
     /// Opens a bounded incremental raw-PCM16 session at a supported source rate.
@@ -322,7 +422,7 @@ impl StreamingSession {
             self.current_has_audio = true;
             let transition = self.vad.process(frame).map_err(|_| SttError::Audio)?;
             if transition == VadEvent::Ended {
-                let text = finish_with_tail_padding(self.stream.as_mut())?;
+                let text = finish_with_tail_padding(self.stream.as_mut())?.text;
                 ensure_active(&self.context)?;
                 self.last_final = Some(text.clone());
                 updates.push(Transcript {
@@ -367,7 +467,7 @@ impl StreamingSession {
         }
         self.finished = true;
         let text = if self.current_has_audio {
-            finish_with_tail_padding(self.stream.as_mut())?
+            finish_with_tail_padding(self.stream.as_mut())?.text
         } else {
             self.last_final.take().ok_or(SttError::Audio)?
         };
@@ -380,7 +480,7 @@ impl StreamingSession {
 }
 
 /// Feeds bounded trailing silence, then signals end-of-input and returns the final text.
-fn finish_with_tail_padding(stream: &mut dyn BackendStream) -> Result<String, SttError> {
+fn finish_with_tail_padding(stream: &mut dyn BackendStream) -> Result<Recognition, SttError> {
     stream.accept(&TAIL_PADDING)?;
     stream.finish()
 }
@@ -433,12 +533,15 @@ mod tests {
             Ok(format!("partial-{}", self.accepted))
         }
 
-        fn finish(&mut self) -> Result<String, SttError> {
+        fn finish(&mut self) -> Result<Recognition, SttError> {
             if self.finished {
                 return Err(SttError::Engine);
             }
             self.finished = true;
-            Ok(format!("final-{}", self.accepted))
+            Ok(Recognition {
+                text: format!("final-{}", self.accepted),
+                tokens: Vec::new(),
+            })
         }
     }
 
@@ -466,6 +569,40 @@ mod tests {
                 max_utterance_ms: 1_000,
             },
         )
+    }
+
+    #[test]
+    fn tokens_group_into_words_on_the_model_time_scale() {
+        use impossible_voice_sherpa_sys::TimedToken;
+        let token = |text: &str, start_seconds| TimedToken {
+            text: text.to_owned(),
+            start_seconds,
+        };
+        let recognition = Recognition {
+            text: "hello there".to_owned(),
+            tokens: vec![
+                token(" hel", 1.0),
+                token("lo", 1.04),
+                token(" ", 1.2),
+                token("there", 1.24),
+                token(" now", 4.0),
+            ],
+        };
+        let words = words_from_tokens(&recognition, 8.1);
+        let spans = words
+            .iter()
+            .map(|word| (word.text.as_str(), word.start_seconds, word.end_seconds))
+            .collect::<Vec<_>>();
+        // Times are doubled, starts lead the first token by 0.3 s, and ends follow the last
+        // token by one frame without crossing the next word or the recording end.
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].0, "hello");
+        assert!((spans[0].1 - 1.7).abs() < 1e-4 && (spans[0].2 - 2.16).abs() < 1e-4);
+        assert_eq!(spans[1].0, "there");
+        assert!((spans[1].1 - 2.18).abs() < 1e-4 && (spans[1].2 - 2.56).abs() < 1e-4);
+        assert_eq!(spans[2].0, "now");
+        assert!((spans[2].1 - 7.7).abs() < 1e-4 && (spans[2].2 - 8.08).abs() < 1e-4);
+        assert!(words_from_tokens(&Recognition::default(), 1.0).is_empty());
     }
 
     #[test]

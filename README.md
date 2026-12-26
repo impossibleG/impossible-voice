@@ -65,6 +65,12 @@ Batch transcription:
 curl -F "file=@sample.wav;type=audio/wav" http://127.0.0.1:8080/v1/audio/transcriptions
 ```
 
+Subtitles (`srt` or `vtt`) and timestamps (`verbose_json`) from the same route:
+
+```text
+curl -F "file=@meeting.wav" -F response_format=srt http://127.0.0.1:8080/v1/audio/transcriptions
+```
+
 Speech synthesis:
 
 ```text

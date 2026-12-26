@@ -490,6 +490,24 @@ impl OnlineRecognizer {
     }
 }
 
+/// One recognized token with its start time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedToken {
+    /// Token text as the model's vocabulary spells it; a leading space starts a new word.
+    pub text: String,
+    /// Start time in seconds from the beginning of the stream.
+    pub start_seconds: f32,
+}
+
+/// Owned final recognition result.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Recognition {
+    /// Recognized UTF-8 text.
+    pub text: String,
+    /// Recognized tokens in order, with start times.
+    pub tokens: Vec<TimedToken>,
+}
+
 /// One owned online recognition stream.
 pub struct OnlineStream {
     recognizer: OnlineRecognizer,
@@ -537,6 +555,34 @@ impl OnlineStream {
     /// # Errors
     /// Returns a sanitized error for invalid native output.
     pub fn text(&self) -> Result<String, NativeError> {
+        self.read_result(false).map(|recognition| recognition.text)
+    }
+
+    /// Signals end-of-input, drains ready decoder work, and returns final text.
+    ///
+    /// # Errors
+    /// Rejects repeated finish or invalid native output.
+    pub fn finish(&mut self) -> Result<String, NativeError> {
+        self.finish_timed().map(|recognition| recognition.text)
+    }
+
+    /// Signals end-of-input, drains ready decoder work, and returns final text with token times.
+    ///
+    /// # Errors
+    /// Rejects repeated finish or invalid native output.
+    pub fn finish_timed(&mut self) -> Result<Recognition, NativeError> {
+        if self.finished {
+            return Err(NativeError::new("speech stream is already finished"));
+        }
+        self.finished = true;
+        unsafe {
+            (self.recognizer.0.runtime.0.input_finished)(self.pointer as *const c_void);
+        }
+        self.decode_available()?;
+        self.read_result(true)
+    }
+
+    fn read_result(&self, with_tokens: bool) -> Result<Recognition, NativeError> {
         let _guard = lock(&self.recognizer.0.gate)?;
         let result = unsafe {
             (self.recognizer.0.runtime.0.get_result)(
@@ -547,25 +593,9 @@ impl OnlineStream {
         if result.is_null() {
             return Err(NativeError::new("speech recognition result is unavailable"));
         }
-        let text = unsafe { read_owned_string((*result).text) };
+        let recognition = unsafe { read_recognition(result, with_tokens) };
         unsafe { (self.recognizer.0.runtime.0.destroy_result)(result) };
-        text
-    }
-
-    /// Signals end-of-input, drains ready decoder work, and returns final text.
-    ///
-    /// # Errors
-    /// Rejects repeated finish or invalid native output.
-    pub fn finish(&mut self) -> Result<String, NativeError> {
-        if self.finished {
-            return Err(NativeError::new("speech stream is already finished"));
-        }
-        self.finished = true;
-        unsafe {
-            (self.recognizer.0.runtime.0.input_finished)(self.pointer as *const c_void);
-        }
-        self.decode_available()?;
-        self.text()
+        recognition
     }
 
     fn decode_available(&self) -> Result<(), NativeError> {
@@ -703,6 +733,43 @@ fn lock(mutex: &Mutex<()>) -> Result<MutexGuard<'_, ()>, NativeError> {
 
 fn read_static_string(pointer: *const c_char) -> Result<String, NativeError> {
     unsafe { read_owned_string(pointer) }
+}
+
+/// Copies a native recognition result into owned values.
+///
+/// # Safety
+/// `result` must be a non-null result returned by `SherpaOnnxGetOnlineStreamResult` that has not
+/// been destroyed.
+unsafe fn read_recognition(
+    result: *const OnlineRecognizerResult,
+    with_tokens: bool,
+) -> Result<Recognition, NativeError> {
+    let result = unsafe { &*result };
+    let text = unsafe { read_owned_string(result.text) }?;
+    if !with_tokens || result.count <= 0 {
+        return Ok(Recognition {
+            text,
+            tokens: Vec::new(),
+        });
+    }
+    let count = usize::try_from(result.count)
+        .map_err(|_| NativeError::new("native runtime returned invalid tokens"))?;
+    if result.tokens_arr.is_null() || result.timestamps.is_null() {
+        return Err(NativeError::new("native runtime returned invalid tokens"));
+    }
+    let texts = unsafe { std::slice::from_raw_parts(result.tokens_arr, count) };
+    let times = unsafe { std::slice::from_raw_parts(result.timestamps, count) };
+    let mut tokens = Vec::with_capacity(count);
+    for (&token, &start_seconds) in texts.iter().zip(times) {
+        if !start_seconds.is_finite() || start_seconds < 0.0 {
+            return Err(NativeError::new("native runtime returned invalid tokens"));
+        }
+        tokens.push(TimedToken {
+            text: unsafe { read_owned_string(token) }?,
+            start_seconds,
+        });
+    }
+    Ok(Recognition { text, tokens })
 }
 
 unsafe fn read_owned_string(pointer: *const c_char) -> Result<String, NativeError> {

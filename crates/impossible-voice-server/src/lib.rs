@@ -4,6 +4,7 @@ pub mod config;
 pub mod engines;
 pub mod grpc;
 pub mod mcp;
+mod transcript_format;
 pub mod voice_api;
 
 use std::{
