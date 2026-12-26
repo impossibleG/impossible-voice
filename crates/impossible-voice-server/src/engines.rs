@@ -115,22 +115,36 @@ impl VoiceEngines {
     }
 }
 
+fn map_stt_backend_error(error: impossible_voice_stt::SttError) -> VoiceBackendError {
+    use impossible_voice_stt::SttError;
+    match error {
+        SttError::InvalidInput | SttError::Audio => VoiceBackendError::InvalidInput,
+        SttError::Busy => VoiceBackendError::Busy,
+        SttError::Cancelled => VoiceBackendError::Cancelled,
+        SttError::DeadlineExceeded => VoiceBackendError::DeadlineExceeded,
+        SttError::Engine => VoiceBackendError::Engine,
+    }
+}
+
 impl VoiceBackend for VoiceEngines {
     fn transcribe(
         &self,
         audio: &impossible_voice_audio::MonoPcm,
         context: &impossible_server_core::RequestContext,
     ) -> Result<String, VoiceBackendError> {
-        self.stt.transcribe(audio, context).map_err(|error| {
-            use impossible_voice_stt::SttError;
-            match error {
-                SttError::InvalidInput | SttError::Audio => VoiceBackendError::InvalidInput,
-                SttError::Busy => VoiceBackendError::Busy,
-                SttError::Cancelled => VoiceBackendError::Cancelled,
-                SttError::DeadlineExceeded => VoiceBackendError::DeadlineExceeded,
-                SttError::Engine => VoiceBackendError::Engine,
-            }
-        })
+        self.stt
+            .transcribe(audio, context)
+            .map_err(map_stt_backend_error)
+    }
+
+    fn transcribe_timed(
+        &self,
+        audio: &impossible_voice_audio::MonoPcm,
+        context: &impossible_server_core::RequestContext,
+    ) -> Result<impossible_voice_stt::TimedTranscript, VoiceBackendError> {
+        self.stt
+            .transcribe_timed(audio, context)
+            .map_err(map_stt_backend_error)
     }
 
     fn synthesize(
@@ -293,6 +307,17 @@ mod tests {
         // The final word must survive end-of-input; streaming decoders drop it without tail
         // padding.
         assert!(text.ends_with("friday"), "final word was lost: {text:?}");
+        let timed = engines.stt().transcribe_timed(speech.audio(), &context)?;
+        let last = timed.words.last().ok_or("no word timings")?;
+        assert_eq!(last.text, "friday");
+        assert!(
+            timed
+                .words
+                .windows(2)
+                .all(|pair| pair[0].end_seconds <= pair[1].start_seconds)
+        );
+        assert!(last.start_seconds < last.end_seconds);
+        assert!(last.end_seconds <= timed.duration_seconds);
         Ok(())
     }
 }

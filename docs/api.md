@@ -13,14 +13,28 @@ HTTP listener at `127.0.0.1:8080`; gRPC uses the distinct loopback listener at
   as WAV when it has a RIFF/WAVE header; raw PCM always needs an explicit type.
 - `sample_rate` (required only for raw PCM16): one supported rate from 8, 16, 22.05, 24, 32,
   44.1, or 48 kHz.
-- `response_format` (optional): `json` (default, `{"text":"..."}`) or `text` (`text/plain`).
+- `response_format` (optional): `json` (default, `{"text":"..."}`), `text` (`text/plain`),
+  `verbose_json`, `srt`, or `vtt`. The last three carry timings: `verbose_json` returns
+  `duration`, `text`, and `segments` with `start`/`end` seconds; `srt` and `vtt` return subtitle
+  files with one cue per segment.
+- `timestamp_granularities[]` (optional, repeatable, `verbose_json` only): `segment` and/or
+  `word`. With `word`, the response also lists `words` with `word`, `start`, and `end`.
 - `language` (optional): `en`, a regional `en-*` tag, or `english`. Other languages are rejected
   because the curated model is English-only.
 - `model`, `prompt`, and `temperature` (optional): accepted for compatibility. The curated model
   is always used, it takes no prompt, and decoding is greedy, so they do not change the result.
   `temperature` must still be between 0 and 1.
 
-Each field may appear once; unknown or repeated fields are rejected.
+Each field other than `timestamp_granularities[]` may appear once; unknown or repeated fields
+are rejected.
+
+Timings come from the streaming model's token times and are accurate to roughly a quarter of a
+second. Segments break at pauses of 0.6 s or more and are capped at 6 s and 84 characters, so
+each subtitle cue fits on two lines. For example:
+
+```text
+curl -F "file=@meeting.wav" -F response_format=srt http://127.0.0.1:8080/v1/audio/transcriptions
+```
 
 The native `POST /api/v1/transcriptions` accepts the audio as the complete request body. Use
 `content-type: audio/wav` for WAV, or `content-type: audio/pcm` with

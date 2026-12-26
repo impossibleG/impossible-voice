@@ -15,10 +15,12 @@ use axum::{
 };
 use impossible_server_core::{CancellationToken, RequestContext, ServerLimits};
 use impossible_voice_audio::{AudioLimits, MonoPcm};
-use impossible_voice_stt::{StreamingSession, Transcript, TranscriptKind};
+use impossible_voice_stt::{StreamingSession, TimedTranscript, Transcript, TranscriptKind};
 use impossible_voice_tts::Synthesis;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::transcript_format::{self, VerboseTranscription};
 
 const MAX_MULTIPART_FIELD_BYTES: usize = 64 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
@@ -76,6 +78,25 @@ pub trait VoiceBackend: Send + Sync + 'static {
         context: &RequestContext,
     ) -> Result<String, VoiceBackendError>;
 
+    /// Transcribes a complete validated recording with word timings.
+    ///
+    /// Backends that cannot report timings return the text with no words; transports then fall
+    /// back to one segment spanning the recording.
+    ///
+    /// # Errors
+    /// Returns a sanitized input, capacity, cancellation, deadline, or engine failure.
+    fn transcribe_timed(
+        &self,
+        audio: &MonoPcm,
+        context: &RequestContext,
+    ) -> Result<TimedTranscript, VoiceBackendError> {
+        Ok(TimedTranscript {
+            text: self.transcribe(audio, context)?,
+            duration_seconds: duration_seconds(audio),
+            words: Vec::new(),
+        })
+    }
+
     /// Synthesizes a complete recording with the curated voice.
     ///
     /// # Errors
@@ -96,6 +117,11 @@ pub trait VoiceBackend: Send + Sync + 'static {
         sample_rate: u32,
         context: RequestContext,
     ) -> Result<Box<dyn RealtimeTranscriber>, VoiceBackendError>;
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn duration_seconds(audio: &MonoPcm) -> f32 {
+    audio.samples().len() as f32 / audio.sample_rate() as f32
 }
 
 fn map_stt_error(error: impossible_voice_stt::SttError) -> VoiceBackendError {
@@ -239,13 +265,38 @@ async fn openai_transcription(
         form.sample_rate,
         &form.audio,
     )?;
-    let Json(TranscriptionResponse { text }) = transcribe(state, context, audio).await?;
+    if matches!(
+        form.response_format,
+        TranscriptFormat::Json | TranscriptFormat::Text
+    ) {
+        let Json(TranscriptionResponse { text }) = transcribe(state, context, audio).await?;
+        return Ok(if form.response_format == TranscriptFormat::Text {
+            plain(text, "text/plain; charset=utf-8")
+        } else {
+            Json(TranscriptionResponse { text }).into_response()
+        });
+    }
+    let timed =
+        tokio::task::spawn_blocking(move || state.backend.transcribe_timed(&audio, &context))
+            .await
+            .map_err(|_| ApiError::from(VoiceBackendError::Engine))??;
     Ok(match form.response_format {
-        TranscriptFormat::Json => Json(TranscriptionResponse { text }).into_response(),
-        TranscriptFormat::Text => {
-            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        TranscriptFormat::Srt => plain(
+            transcript_format::srt(&transcript_format::segments(&timed)),
+            "text/plain; charset=utf-8",
+        ),
+        TranscriptFormat::Vtt => plain(
+            transcript_format::vtt(&transcript_format::segments(&timed)),
+            "text/vtt; charset=utf-8",
+        ),
+        TranscriptFormat::Json | TranscriptFormat::Text | TranscriptFormat::VerboseJson => {
+            Json(VerboseTranscription::new(timed, form.word_timestamps)).into_response()
         }
     })
+}
+
+fn plain(body: String, content_type: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
 
 /// Output shape requested by an OpenAI-compatible transcription client.
@@ -253,6 +304,39 @@ async fn openai_transcription(
 enum TranscriptFormat {
     Json,
     Text,
+    VerboseJson,
+    Srt,
+    Vtt,
+}
+
+impl TranscriptFormat {
+    fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
+        Ok(
+            match form_text(bytes, 32, "response_format is unsupported")? {
+                "json" => Self::Json,
+                "text" => Self::Text,
+                "verbose_json" => Self::VerboseJson,
+                "srt" => Self::Srt,
+                "vtt" => Self::Vtt,
+                _ => {
+                    return Err(ApiError::invalid(
+                        "response_format must be json, text, verbose_json, srt, or vtt",
+                    ));
+                }
+            },
+        )
+    }
+}
+
+/// Reads one `timestamp_granularities[]` value.
+fn parse_granularity(bytes: &[u8]) -> Result<&'static str, ApiError> {
+    match form_text(bytes, 16, "timestamp_granularities is unsupported")? {
+        "segment" => Ok("segment"),
+        "word" => Ok("word"),
+        _ => Err(ApiError::invalid(
+            "timestamp_granularities must be segment or word",
+        )),
+    }
 }
 
 /// Validated fields of one OpenAI-compatible multipart transcription request.
@@ -262,6 +346,7 @@ struct TranscriptionForm {
     audio: Bytes,
     sample_rate: Option<u32>,
     response_format: TranscriptFormat,
+    word_timestamps: bool,
 }
 
 impl TranscriptionForm {
@@ -269,6 +354,7 @@ impl TranscriptionForm {
         let mut audio = None;
         let mut sample_rate = None;
         let mut response_format = None;
+        let mut granularities = Vec::new();
         let mut seen = Vec::<String>::new();
         while let Some(field) = multipart
             .next_field()
@@ -281,6 +367,16 @@ impl TranscriptionForm {
                 .bytes()
                 .await
                 .map_err(|_| ApiError::invalid("multipart field is malformed"))?;
+            if matches!(
+                name.as_str(),
+                "timestamp_granularities[]" | "timestamp_granularities"
+            ) {
+                let granularity = parse_granularity(&bytes)?;
+                if !granularities.contains(&granularity) {
+                    granularities.push(granularity);
+                }
+                continue;
+            }
             if seen.contains(&name) {
                 return Err(ApiError::invalid(
                     "multipart field is unsupported or duplicated",
@@ -295,19 +391,7 @@ impl TranscriptionForm {
                             .map_err(|_| ApiError::invalid("sample_rate is malformed"))?,
                     );
                 }
-                "response_format" => {
-                    response_format = Some(
-                        match form_text(&bytes, 32, "response_format is unsupported")? {
-                            "json" => TranscriptFormat::Json,
-                            "text" => TranscriptFormat::Text,
-                            _ => {
-                                return Err(ApiError::invalid(
-                                    "response_format must be json or text",
-                                ));
-                            }
-                        },
-                    );
-                }
+                "response_format" => response_format = Some(TranscriptFormat::parse(&bytes)?),
                 "language" => {
                     let language = form_text(&bytes, 32, "language is malformed")?;
                     if !is_english(language) {
@@ -343,11 +427,18 @@ impl TranscriptionForm {
             seen.push(name);
         }
         let (content_type, audio) = audio.ok_or_else(|| ApiError::invalid("file is required"))?;
+        let response_format = response_format.unwrap_or(TranscriptFormat::Json);
+        if !granularities.is_empty() && response_format != TranscriptFormat::VerboseJson {
+            return Err(ApiError::invalid(
+                "timestamp_granularities requires response_format verbose_json",
+            ));
+        }
         Ok(Self {
             content_type,
             audio,
             sample_rate,
-            response_format: response_format.unwrap_or(TranscriptFormat::Json),
+            response_format,
+            word_timestamps: granularities.contains(&"word"),
         })
     }
 }
@@ -1020,6 +1111,27 @@ mod tests {
             Ok("fake transcript".to_owned())
         }
 
+        fn transcribe_timed(
+            &self,
+            _audio: &MonoPcm,
+            _context: &impossible_server_core::RequestContext,
+        ) -> Result<impossible_voice_stt::TimedTranscript, VoiceBackendError> {
+            let word = |text: &str, start_seconds, end_seconds| impossible_voice_stt::Word {
+                text: text.to_owned(),
+                start_seconds,
+                end_seconds,
+            };
+            Ok(impossible_voice_stt::TimedTranscript {
+                text: "fake transcript again".to_owned(),
+                duration_seconds: 4.0,
+                words: vec![
+                    word("fake", 0.25, 0.5),
+                    word("transcript", 0.5, 1.0),
+                    word("again", 2.5, 3.0),
+                ],
+            })
+        }
+
         fn synthesize(
             &self,
             text: &str,
@@ -1255,7 +1367,7 @@ mod tests {
                     ("file", None, wav.as_slice()),
                     ("response_format", None, b"mp4".as_slice()),
                 ],
-                "response_format must be json or text",
+                "response_format must be json, text, verbose_json, srt, or vtt",
             ),
             (
                 vec![
@@ -1286,6 +1398,89 @@ mod tests {
             let rejected: Value = serde_json::from_slice(&rejected.bytes().await?)?;
             assert_eq!(rejected["error"]["message"], message);
         }
+        stop_server(shutdown, task).await
+    }
+
+    #[tokio::test]
+    async fn openai_transcription_returns_timestamps_and_subtitles() -> Result<(), Box<dyn Error>> {
+        let (address, shutdown, task) = start_server().await?;
+        let client = Client::new();
+        let wav = wav_16k(320);
+
+        let verbose = post_form(
+            &client,
+            &address,
+            &[
+                ("file", None, &wav),
+                ("response_format", None, b"verbose_json"),
+                ("timestamp_granularities[]", None, b"word"),
+                ("timestamp_granularities[]", None, b"segment"),
+            ],
+        )
+        .await?;
+        assert_eq!(verbose.status(), StatusCode::OK);
+        let verbose: Value = serde_json::from_slice(&verbose.bytes().await?)?;
+        assert_eq!(verbose["text"], "fake transcript again");
+        assert_eq!(verbose["duration"], 4.0);
+        assert_eq!(verbose["segments"].as_array().map(Vec::len), Some(2));
+        assert_eq!(verbose["segments"][0]["text"], "fake transcript");
+        assert_eq!(verbose["segments"][1]["start"], 2.5);
+        assert_eq!(verbose["words"][1]["word"], "transcript");
+        assert_eq!(verbose["words"][1]["end"], 1.0);
+
+        let segments_only = post_form(
+            &client,
+            &address,
+            &[
+                ("file", None, &wav),
+                ("response_format", None, b"verbose_json"),
+            ],
+        )
+        .await?;
+        let segments_only: Value = serde_json::from_slice(&segments_only.bytes().await?)?;
+        assert!(segments_only.get("words").is_none());
+
+        let srt = post_form(
+            &client,
+            &address,
+            &[("file", None, &wav), ("response_format", None, b"srt")],
+        )
+        .await?;
+        assert_eq!(srt.status(), StatusCode::OK);
+        assert_eq!(
+            srt.text().await?,
+            "1\n00:00:00,250 --> 00:00:01,000\nfake transcript\n\n\
+             2\n00:00:02,500 --> 00:00:03,000\nagain\n\n"
+        );
+
+        let vtt = post_form(
+            &client,
+            &address,
+            &[("file", None, &wav), ("response_format", None, b"vtt")],
+        )
+        .await?;
+        assert_eq!(vtt.headers()["content-type"], "text/vtt; charset=utf-8");
+        assert!(
+            vtt.text()
+                .await?
+                .starts_with("WEBVTT\n\n00:00:00.250 --> 00:00:01.000\n")
+        );
+
+        let mismatched = post_form(
+            &client,
+            &address,
+            &[
+                ("file", None, &wav),
+                ("timestamp_granularities[]", None, b"word"),
+            ],
+        )
+        .await?;
+        assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+        let mismatched: Value = serde_json::from_slice(&mismatched.bytes().await?)?;
+        assert_eq!(
+            mismatched["error"]["message"],
+            "timestamp_granularities requires response_format verbose_json"
+        );
         stop_server(shutdown, task).await
     }
 
