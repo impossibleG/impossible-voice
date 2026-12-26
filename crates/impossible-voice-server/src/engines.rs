@@ -284,16 +284,15 @@ mod tests {
             CancellationToken::new(),
             Some(Duration::from_secs(120)),
         )?;
-        let speech = engines
-            .tts()
-            .synthesize("A short voice test.", 1.0, &context)?;
+        let speech =
+            engines
+                .tts()
+                .synthesize("Please send the report by Friday.", 1.0, &context)?;
         assert!(!speech.audio().samples().is_empty());
-        assert!(
-            !engines
-                .stt()
-                .transcribe(speech.audio(), &context)?
-                .is_empty()
-        );
+        let text = engines.stt().transcribe(speech.audio(), &context)?;
+        // The final word must survive end-of-input; streaming decoders drop it without tail
+        // padding.
+        assert!(text.ends_with("friday"), "final word was lost: {text:?}");
         Ok(())
     }
 }

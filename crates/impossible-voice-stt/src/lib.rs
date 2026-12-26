@@ -18,6 +18,13 @@ use impossible_voice_sherpa_sys::{OnlineRecognizer, OnlineStream};
 
 const ENGINE_SAMPLE_RATE: u32 = 16_000;
 const VAD_FRAME_SAMPLES: usize = 320;
+/// Trailing silence fed to the streaming recognizer before end-of-input.
+///
+/// The pinned streaming model needs right context after the last spoken frame; without it the
+/// decoder drops or truncates the final word ("friday" becomes "f"). 0.66 s at 16 kHz is the
+/// tail padding used by the upstream sherpa-onnx streaming examples.
+const TAIL_PADDING_SAMPLES: usize = 10_560;
+static TAIL_PADDING: [f32; TAIL_PADDING_SAMPLES] = [0.0; TAIL_PADDING_SAMPLES];
 
 /// Sanitized speech-recognition failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +232,7 @@ impl SttEngine {
         let mut stream = self.backend.stream()?;
         stream.accept(converted.samples())?;
         ensure_active(context)?;
-        let text = stream.finish()?;
+        let text = finish_with_tail_padding(stream.as_mut())?;
         ensure_active(context)?;
         Ok(text)
     }
@@ -315,7 +322,7 @@ impl StreamingSession {
             self.current_has_audio = true;
             let transition = self.vad.process(frame).map_err(|_| SttError::Audio)?;
             if transition == VadEvent::Ended {
-                let text = self.stream.finish()?;
+                let text = finish_with_tail_padding(self.stream.as_mut())?;
                 ensure_active(&self.context)?;
                 self.last_final = Some(text.clone());
                 updates.push(Transcript {
@@ -360,7 +367,7 @@ impl StreamingSession {
         }
         self.finished = true;
         let text = if self.current_has_audio {
-            self.stream.finish()?
+            finish_with_tail_padding(self.stream.as_mut())?
         } else {
             self.last_final.take().ok_or(SttError::Audio)?
         };
@@ -370,6 +377,12 @@ impl StreamingSession {
             text,
         })
     }
+}
+
+/// Feeds bounded trailing silence, then signals end-of-input and returns the final text.
+fn finish_with_tail_padding(stream: &mut dyn BackendStream) -> Result<String, SttError> {
+    stream.accept(&TAIL_PADDING)?;
+    stream.finish()
 }
 
 fn ensure_active(context: &RequestContext) -> Result<(), SttError> {
@@ -460,7 +473,7 @@ mod tests {
         let engine = engine(1)?;
         let audio = MonoPcm::new(8_000, vec![0.25; 800])?;
         let text = engine.transcribe(&audio, &context(CancellationToken::new())?)?;
-        assert_eq!(text, "final-1599");
+        assert_eq!(text, format!("final-{}", 1_599 + TAIL_PADDING_SAMPLES));
         Ok(())
     }
 
@@ -487,11 +500,31 @@ mod tests {
             .iter()
             .find(|update| update.kind == TranscriptKind::Final)
             .ok_or("missing VAD final")?;
-        assert_eq!(vad_final.text, "final-640");
+        assert_eq!(
+            vad_final.text,
+            format!("final-{}", 640 + TAIL_PADDING_SAMPLES)
+        );
         let explicit_final = session.finish()?;
         assert_eq!(explicit_final.kind, TranscriptKind::Final);
         assert_eq!(explicit_final.text, vad_final.text);
         assert_ne!(explicit_final.text, "final-0");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_commit_pads_the_tail_before_end_of_input() -> Result<(), Box<dyn Error>> {
+        let engine = engine(1)?;
+        let mut session = engine.start_stream(16_000, context(CancellationToken::new())?)?;
+        let speech = vec![2_000_i16; VAD_FRAME_SAMPLES]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        session.push_pcm16(&speech)?;
+        let committed = session.finish()?;
+        assert_eq!(
+            committed.text,
+            format!("final-{}", VAD_FRAME_SAMPLES + TAIL_PADDING_SAMPLES)
+        );
         Ok(())
     }
 
