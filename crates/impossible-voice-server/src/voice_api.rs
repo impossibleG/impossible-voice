@@ -231,50 +231,167 @@ async fn native_transcription(
 async fn openai_transcription(
     State(state): State<ApiState>,
     Extension(context): Extension<RequestContext>,
-    mut multipart: Multipart,
-) -> Result<Json<TranscriptionResponse>, ApiError> {
-    let mut audio = None;
-    let mut sample_rate = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| ApiError::invalid("multipart body is malformed"))?
-    {
-        let name = field.name().unwrap_or_default().to_owned();
-        let content_type = field.content_type().map(str::to_owned);
-        let bytes = field
-            .bytes()
+    multipart: Multipart,
+) -> Result<Response, ApiError> {
+    let form = TranscriptionForm::read(multipart).await?;
+    let audio = decode_audio(
+        multipart_audio_type(form.content_type.as_deref(), &form.audio),
+        form.sample_rate,
+        &form.audio,
+    )?;
+    let Json(TranscriptionResponse { text }) = transcribe(state, context, audio).await?;
+    Ok(match form.response_format {
+        TranscriptFormat::Json => Json(TranscriptionResponse { text }).into_response(),
+        TranscriptFormat::Text => {
+            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        }
+    })
+}
+
+/// Output shape requested by an OpenAI-compatible transcription client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscriptFormat {
+    Json,
+    Text,
+}
+
+/// Validated fields of one OpenAI-compatible multipart transcription request.
+#[derive(Debug)]
+struct TranscriptionForm {
+    content_type: Option<String>,
+    audio: Bytes,
+    sample_rate: Option<u32>,
+    response_format: TranscriptFormat,
+}
+
+impl TranscriptionForm {
+    async fn read(mut multipart: Multipart) -> Result<Self, ApiError> {
+        let mut audio = None;
+        let mut sample_rate = None;
+        let mut response_format = None;
+        let mut seen = Vec::<String>::new();
+        while let Some(field) = multipart
+            .next_field()
             .await
-            .map_err(|_| ApiError::invalid("multipart field is malformed"))?;
-        match name.as_str() {
-            "file" if audio.is_none() => {
-                audio = Some((content_type, bytes));
-            }
-            "sample_rate" if bytes.len() <= 16 => {
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| ApiError::invalid("sample_rate is malformed"))?;
-                sample_rate = Some(
-                    text.parse::<u32>()
-                        .map_err(|_| ApiError::invalid("sample_rate is malformed"))?,
-                );
-            }
-            "model" if bytes.len() <= MAX_MULTIPART_FIELD_BYTES => {}
-            _ => {
+            .map_err(|_| ApiError::invalid("multipart body is malformed"))?
+        {
+            let name = field.name().unwrap_or_default().to_owned();
+            let content_type = field.content_type().map(str::to_owned);
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::invalid("multipart field is malformed"))?;
+            if seen.contains(&name) {
                 return Err(ApiError::invalid(
                     "multipart field is unsupported or duplicated",
                 ));
             }
+            match name.as_str() {
+                "file" => audio = Some((content_type, bytes)),
+                "sample_rate" => {
+                    sample_rate = Some(
+                        form_text(&bytes, 16, "sample_rate is malformed")?
+                            .parse::<u32>()
+                            .map_err(|_| ApiError::invalid("sample_rate is malformed"))?,
+                    );
+                }
+                "response_format" => {
+                    response_format = Some(
+                        match form_text(&bytes, 32, "response_format is unsupported")? {
+                            "json" => TranscriptFormat::Json,
+                            "text" => TranscriptFormat::Text,
+                            _ => {
+                                return Err(ApiError::invalid(
+                                    "response_format must be json or text",
+                                ));
+                            }
+                        },
+                    );
+                }
+                "language" => {
+                    let language = form_text(&bytes, 32, "language is malformed")?;
+                    if !is_english(language) {
+                        return Err(ApiError::invalid(
+                            "language is unsupported; the curated model is English-only",
+                        ));
+                    }
+                }
+                "temperature" => {
+                    // Decoding is greedy, so any valid temperature gives the same result.
+                    let temperature = form_text(&bytes, 16, "temperature is malformed")?
+                        .parse::<f32>()
+                        .map_err(|_| ApiError::invalid("temperature is malformed"))?;
+                    if !(0.0..=1.0).contains(&temperature) {
+                        return Err(ApiError::invalid("temperature must be between 0 and 1"));
+                    }
+                }
+                // Accepted for compatibility: the curated model is always used and takes no
+                // prompt.
+                "model" | "prompt" => {
+                    form_text(
+                        &bytes,
+                        MAX_MULTIPART_FIELD_BYTES,
+                        "multipart field is malformed",
+                    )?;
+                }
+                _ => {
+                    return Err(ApiError::invalid(
+                        "multipart field is unsupported or duplicated",
+                    ));
+                }
+            }
+            seen.push(name);
         }
+        let (content_type, audio) = audio.ok_or_else(|| ApiError::invalid("file is required"))?;
+        Ok(Self {
+            content_type,
+            audio,
+            sample_rate,
+            response_format: response_format.unwrap_or(TranscriptFormat::Json),
+        })
     }
-    let (content_type, bytes) = audio.ok_or_else(|| ApiError::invalid("file is required"))?;
-    let audio = decode_audio(
-        content_type
-            .as_deref()
-            .unwrap_or("application/octet-stream"),
-        sample_rate,
-        &bytes,
-    )?;
-    transcribe(state, context, audio).await
+}
+
+/// Reads one bounded UTF-8 form value.
+fn form_text<'a>(
+    bytes: &'a [u8],
+    max_bytes: usize,
+    message: &'static str,
+) -> Result<&'a str, ApiError> {
+    if bytes.len() > max_bytes {
+        return Err(ApiError::invalid(message));
+    }
+    std::str::from_utf8(bytes)
+        .map(str::trim)
+        .map_err(|_| ApiError::invalid(message))
+}
+
+/// Accepts ISO 639-1 `en`, a regional `en-*` tag, or `english`, in any case.
+fn is_english(language: &str) -> bool {
+    let primary = language.split(['-', '_']).next().unwrap_or_default();
+    primary.eq_ignore_ascii_case("en") || language.eq_ignore_ascii_case("english")
+}
+
+/// Resolves the media type of an uploaded file.
+///
+/// Many OpenAI-compatible clients upload files as `application/octet-stream` or with no part
+/// type at all. A RIFF/WAVE header is unambiguous, so such uploads are read as WAV; raw PCM
+/// still needs an explicit type and sample rate.
+fn multipart_audio_type<'a>(declared: Option<&'a str>, bytes: &[u8]) -> &'a str {
+    let generic = declared.is_none_or(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("application/octet-stream")
+    });
+    let is_wav = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE";
+    if generic && is_wav {
+        "audio/wav"
+    } else {
+        declared.unwrap_or("application/octet-stream")
+    }
 }
 
 async fn transcribe(
@@ -1025,6 +1142,150 @@ mod tests {
         assert!(malformed.headers().contains_key("x-request-id"));
         let malformed: Value = serde_json::from_slice(&malformed.bytes().await?)?;
         assert_eq!(malformed["error"]["code"], "invalid_request");
+        stop_server(shutdown, task).await
+    }
+
+    fn wav_16k(samples: usize) -> Vec<u8> {
+        let data_len = u32::try_from(samples * 2).unwrap_or(u32::MAX);
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&16_000_u32.to_le_bytes());
+        wav.extend_from_slice(&32_000_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(wav.len() + samples * 2, 0);
+        wav
+    }
+
+    /// One multipart part: name, optional part content type, and value.
+    type Part<'a> = (&'a str, Option<&'a str>, &'a [u8]);
+
+    async fn post_form(
+        client: &Client,
+        address: &str,
+        parts: &[Part<'_>],
+    ) -> Result<reqwest::Response, Box<dyn Error>> {
+        const BOUNDARY: &str = "impossible-voice-test-boundary";
+        let mut body = Vec::new();
+        for (name, content_type, value) in parts {
+            body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+            if *name == "file" {
+                body.extend_from_slice(
+                    format!(
+                        "content-disposition: form-data; name=\"{name}\"; filename=\"a.wav\"\r\n"
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                body.extend_from_slice(
+                    format!("content-disposition: form-data; name=\"{name}\"\r\n").as_bytes(),
+                );
+            }
+            if let Some(content_type) = content_type {
+                body.extend_from_slice(format!("content-type: {content_type}\r\n").as_bytes());
+            }
+            body.extend_from_slice(b"\r\n");
+            body.extend_from_slice(value);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        Ok(client
+            .post(format!("http://{address}/v1/audio/transcriptions"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(body)
+            .send()
+            .await?)
+    }
+
+    #[tokio::test]
+    async fn openai_transcription_accepts_common_client_fields() -> Result<(), Box<dyn Error>> {
+        let (address, shutdown, task) = start_server().await?;
+        let client = Client::new();
+        let wav = wav_16k(320);
+
+        // The shape OpenAI SDKs send: a generic file type plus model, language and options.
+        let json = post_form(
+            &client,
+            &address,
+            &[
+                ("file", Some("application/octet-stream"), &wav),
+                ("model", None, b"whisper-1"),
+                ("language", None, b"en"),
+                ("temperature", None, b"0"),
+                ("prompt", None, b"Names: Maria."),
+                ("response_format", None, b"json"),
+            ],
+        )
+        .await?;
+        assert_eq!(json.status(), StatusCode::OK);
+        let json: Value = serde_json::from_slice(&json.bytes().await?)?;
+        assert_eq!(json["text"], "fake transcript");
+
+        // A file part with no type at all, asking for plain text.
+        let text = post_form(
+            &client,
+            &address,
+            &[("file", None, &wav), ("response_format", None, b"text")],
+        )
+        .await?;
+        assert_eq!(text.status(), StatusCode::OK);
+        assert_eq!(text.headers()["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(text.text().await?, "fake transcript");
+
+        for (parts, message) in [
+            (
+                vec![
+                    ("file", None, wav.as_slice()),
+                    ("language", None, b"fr".as_slice()),
+                ],
+                "language is unsupported; the curated model is English-only",
+            ),
+            (
+                vec![
+                    ("file", None, wav.as_slice()),
+                    ("response_format", None, b"mp4".as_slice()),
+                ],
+                "response_format must be json or text",
+            ),
+            (
+                vec![
+                    ("file", None, wav.as_slice()),
+                    ("temperature", None, b"1.5".as_slice()),
+                ],
+                "temperature must be between 0 and 1",
+            ),
+            (
+                vec![
+                    ("file", None, wav.as_slice()),
+                    ("response_format", None, b"json".as_slice()),
+                    ("response_format", None, b"text".as_slice()),
+                ],
+                "multipart field is unsupported or duplicated",
+            ),
+            (
+                vec![(
+                    "file",
+                    Some("application/octet-stream"),
+                    [0_u8; 64].as_slice(),
+                )],
+                "audio content type is unsupported",
+            ),
+        ] {
+            let rejected = post_form(&client, &address, &parts).await?;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let rejected: Value = serde_json::from_slice(&rejected.bytes().await?)?;
+            assert_eq!(rejected["error"]["message"], message);
+        }
         stop_server(shutdown, task).await
     }
 
